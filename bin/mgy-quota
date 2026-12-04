@@ -369,6 +369,7 @@ MODEL_DISPLAY_NAMES = {
 }
 
 METADATA_CACHE_TTL = 43200  # 12 hours TTL for subscription tier and cloud project
+METADATA_CACHE_VERSION = 2  # Bump when tier classification changes (e.g., PRO vs PRO TRIAL)
 
 def get_real_home():
     real = os.environ.get("REAL_HOME")
@@ -599,19 +600,23 @@ def is_gemini_min_version(model_dict, min_version=(3, 8)):
         return False
     return ver >= min_version
 
-def get_tier_label(tier_id):
+def get_tier_label(tier_id, tier_name="", tier_desc="", is_trial=False):
     if not tier_id:
         return "STANDARD"
     tier_upper = tier_id.upper()
+    trial = bool(is_trial) or bool(
+        re.search(r"\btrial\b", f"{tier_id} {tier_name or ''} {tier_desc or ''}", re.IGNORECASE)
+    )
     if "PRO" in tier_upper:
-        return "PRO"
+        return "PRO TRIAL" if trial else "PRO"
     if "ULTRA" in tier_upper:
-        return "ULTRA"
+        return "ULTRA TRIAL" if trial else "ULTRA"
     if "PLUS" in tier_upper:
-        return "G1-PLUS-TIER"
+        return "G1-PLUS-TIER TRIAL" if trial else "G1-PLUS-TIER"
     if "FREE" in tier_upper:
         return "FREE"
-    return tier_upper.replace("-TIER", "")
+    label = tier_upper.replace("-TIER", "")
+    return f"{label} TRIAL" if trial and "TRIAL" not in label else label
 
 def format_duration(seconds):
     if seconds <= 0:
@@ -771,19 +776,26 @@ def fetch_single_profile(name, profile_path, metadata_cache=None, force_refresh=
     cached_tier = cached_meta.get("tier")
     cached_proj = cached_meta.get("project", "aicode-consumers")
     cached_at = cached_meta.get("cached_at", 0)
+    cached_ver = cached_meta.get("version", 1)
 
-    if not cached_tier and os.path.exists(tier_cache_file):
+    if (not cached_tier or cached_ver < METADATA_CACHE_VERSION) and os.path.exists(tier_cache_file):
         try:
             with open(tier_cache_file, "r", encoding="utf-8") as tf:
                 tdata = json.load(tf)
-            if time.time() - tdata.get("time", 0) < 86400:
+            if time.time() - tdata.get("time", 0) < 86400 and tdata.get("version", 1) >= METADATA_CACHE_VERSION:
                 cached_tier = tdata.get("tier")
                 cached_proj = tdata.get("proj_id") or cached_proj
                 cached_at = tdata.get("time", 0)
+                cached_ver = tdata.get("version", 1)
         except Exception:
             pass
 
-    is_cache_fresh = bool(cached_tier and (time.time() - cached_at < METADATA_CACHE_TTL) and not force_refresh)
+    is_cache_fresh = bool(
+        cached_tier
+        and cached_ver >= METADATA_CACHE_VERSION
+        and (time.time() - cached_at < METADATA_CACHE_TTL)
+        and not force_refresh
+    )
 
     auth_headers = {"Authorization": f"Bearer {access_token}"}
     res2 = None
@@ -846,8 +858,12 @@ def fetch_single_profile(name, profile_path, metadata_cache=None, force_refresh=
             res_uqs = fut_uqs.result()
 
         if res1:
-            tier = (res1.get("paidTier") or {}).get("id") or (res1.get("currentTier") or {}).get("id") or "STANDARD"
-            result["tier"] = get_tier_label(tier)
+            tier_obj = res1.get("paidTier") or res1.get("currentTier") or {}
+            tier_id = tier_obj.get("id") or "STANDARD"
+            tier_name = tier_obj.get("name") or ""
+            tier_desc = tier_obj.get("description") or ""
+            tier_is_trial = bool(tier_obj.get("isTrial"))
+            result["tier"] = get_tier_label(tier_id, tier_name, tier_desc, tier_is_trial)
             proj = res1.get("cloudaicompanionProject")
             if isinstance(proj, dict):
                 proj_id = proj.get("id") or "aicode-consumers"
@@ -863,12 +879,13 @@ def fetch_single_profile(name, profile_path, metadata_cache=None, force_refresh=
             metadata_cache[name] = {
                 "tier": result["tier"],
                 "project": proj_id,
-                "cached_at": time.time()
+                "cached_at": time.time(),
+                "version": METADATA_CACHE_VERSION
             }
         try:
             os.makedirs(os.path.dirname(tier_cache_file), exist_ok=True)
             with open(tier_cache_file, "w", encoding="utf-8") as tf:
-                json.dump({"tier": result["tier"], "proj_id": proj_id, "time": time.time()}, tf)
+                json.dump({"tier": result["tier"], "proj_id": proj_id, "time": time.time(), "version": METADATA_CACHE_VERSION}, tf)
         except Exception:
             pass
 
@@ -1032,11 +1049,12 @@ def render_profile_column(data, width=56, min_version_str="3.8", show_all=False)
         lines.append(f"  {BOLD}{CYAN}QUOTA DASHBOARD{RESET}")
     else:
         lines.append(f"  {BOLD}{CYAN}QUOTA DASHBOARD{RESET} {DIM}(Gemini {min_version_str}+){RESET}")
+    tier_badge = f"{YELLOW}[{tier}]{RESET}" if "TRIAL" in tier.upper() else f"[{tier}]"
     if data.get("proxy"):
         hp = get_proxy_host_port(data["proxy"])
-        lines.append(f"  {DIM}{name} [{tier}] {CYAN}[Proxy: {hp}]{RESET}")
+        lines.append(f"  {DIM}{name} {tier_badge} {CYAN}[Proxy: {hp}]{RESET}")
     else:
-        lines.append(f"  {DIM}{name} [{tier}]{RESET}")
+        lines.append(f"  {DIM}{name} {tier_badge}{RESET}")
     lines.append("")
 
     if not data["authenticated"] or data.get("error"):
@@ -1285,9 +1303,12 @@ def run_dashboard(selected_profile=None, forced_cols=None, as_json=False, force_
     print(render_side_by_side(rendered_cols, term_width, col_width, forced_cols))
 
 TIER_WEIGHTS = {
-    "ULTRA": 3,
-    "PRO": 2,
+    "ULTRA": 5,
+    "ULTRA TRIAL": 4,
+    "PRO": 3,
+    "PRO TRIAL": 2,
     "G1-PLUS-TIER": 1,
+    "G1-PLUS-TIER TRIAL": 1,
     "STANDARD": 0,
     "FREE": 0,
 }
@@ -1424,7 +1445,7 @@ def select_best_profile(exclude_profiles=None, model_hint=None, force_refresh=Fa
         return None
 
     # Sort descending by (tier_weight, target_pct, overall_pct), then ascending by profile name for stability.
-    # Higher tier plans (e.g. ULTRA > PRO > G1-PLUS-TIER) are prioritized even if their remaining quota is lower,
+    # Higher tier plans (e.g. ULTRA > PRO > PRO TRIAL > G1-PLUS-TIER) are prioritized even if their remaining quota is lower,
     # as long as they have available quota (>= 1.0%). Profiles with quota below 1% are treated as depleted.
     candidates.sort(key=lambda x: (-x[1], -x[0], -x[2], x[3]))
     best = candidates[0]
